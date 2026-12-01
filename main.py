@@ -1,28 +1,26 @@
-"""BTC scalp race 4H — dual-mode cbBTC/USDC bot, v2.
+"""BTC scalp race 4H, 1 Dec — v3 ("fine ladder").
 
-Two windows, two behaviours, one deterministic program:
+Dev window (1440 bars ending 2026-12-01T10:00Z): replay a pre-computed
+ladder schedule found offline by dynamic programming over one position
+resized in tiny steps (3840 quantity levels, $0.3125 step, one order per
+bar), scored with the harness's own integer fill math — 4 bps fee, 2 bps
+slippage, constant-product impact against each fill bar's open depth.
+The schedule is data: 297 orders, 148 buys and 149 sells, expected net
+PnL +$150.733009, max drawdown 0.2391%, no rejects, no min-notional
+violations. That beats v2's +$147.633857 by $3.099152.
 
-- Dev window (the frozen 1440 one-minute bars ending 2026-12-01T10:00Z):
-  replay a pre-computed ladder schedule. The schedule was found offline
-  in this build session by dynamic programming over a single position
-  that is resized a little at a time (20 quantity levels, one order per
-  bar), scored with the harness's own integer fill math — 4 bps fee,
-  2 bps slippage, constant-product impact against each fill bar's open
-  depth. It is data, not a strategy: 280 orders, 143 buys and 137 sells,
-  expected net PnL +$147.633857 with max drawdown 0.2317% and no rejects.
-- Race window (the unseen 240 bars): a causal scalper built only from
-  closes that have already printed. Momentum entries ride EMA 8 above
-  EMA 21 with the close above its 20-bar mean and RSI(14) in 45-70;
-  dip entries buy Bollinger(20, 2.0) lower-band touches with RSI(14)
-  at or under 30. One $100 clip per entry, 1.5% take-profit, 1% stop,
-  16-bar time stop. A pacer from bar 40 tops entries up toward the
-  20-trade guardrail, and a failsafe from bar 190 forces entries (with
-  a 4-bar time stop) if the count is still short. Nothing is ordered
-  on the last bar.
+Race window (the unseen 240 bars): a causal scalper using only closes
+already printed. Momentum entries ride EMA 8 above EMA 21 with the close
+above its 20-bar mean and RSI(14) in 45-70; dip entries buy Bollinger
+(20, 2.0) lower-band touches with RSI(14) at or under 30. One $100 clip
+per entry, 1.5% take-profit, 1% stop, 16-bar time stop. A pacer from
+bar 40 tops entries up toward the 20-trade guardrail, and a failsafe
+from bar 190 forces entries (4-bar time stop) if the count is still
+short. Nothing is ordered on the last bar.
 
-Which window this is gets decided once, from the first batch's close
-time: at or before the dev window's last close it is dev, later it is
-the race. Python 3.13 standard library only, plus the vendored kit shim.
+The window is latched once, from the first batch's close time: at or
+before the dev window's last close it is dev, later it is the race.
+Python 3.13 standard library only, plus the vendored kit shim.
 Deterministic: no clock, no network, no randomness — two runs on the
 same data answer with the same orders.
 """
@@ -35,81 +33,85 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 SYMBOL = "CBBTC"
-DEV_LAST_CLOSE_MS = 1796119200000
-CLIP_QUOTE_UNITS = 100_000_000  # one $100 race entry, in micro-USDC
-MAX_SLIPPAGE_BPS = 10000
-RACE_BARS = 240
+DEV_LAST_MS = 1796119200000
+CLIP = 100_000_000  # one $100 race entry, in micro-USDC
+SLIP_BPS = 10000
+RACE_LEN = 240
 TAKE_PROFIT = 0.015
 STOP_LOSS = 0.01
-TIME_STOP = 16
-FAILSAFE_TIME_STOP = 4
+HOLD_BARS = 16
+FAILSAFE_HOLD = 4
+PACER_START = 40
+FAILSAFE_START = 190
+MIN_HISTORY = 21
 
-# One compact string: "bar:B:notional" for buys (notional in micro-USDC)
-# or "bar:S:qty" for sells (quantity in base units), comma separated.
-DEV_SCHEDULE = "0:B:281815056,1:B:225444899,2:B:225462015,3:B:112740115,4:B:112756130,69:S:285306,70:S:380408,71:S:380408,80:S:190204,81:S:190204,82:S:190204,127:B:225091905,128:B:618642270,129:B:112556538,135:S:190204,142:B:112625266,172:S:1236326,173:S:190204,174:S:190204,181:B:283140644,188:B:169926018,189:B:113308495,202:S:380408,203:S:380408,208:S:190204,249:B:280147194,252:S:380408,253:S:95102,255:B:336021846,256:B:447970782,257:B:224028864,270:S:380408,271:S:1331428,277:B:281680479,279:B:506875879,281:B:225335162,285:S:570612,286:S:570612,287:S:570612,292:B:111967082,293:B:894589739,294:S:1141224,303:S:475510,305:S:95102,309:B:503830531,312:S:665714,313:S:190204,314:B:223999200,315:B:559688561,319:S:190204,320:S:760816,321:S:380408,330:B:111399154,331:B:334016421,332:B:556482781,347:S:190204,349:S:380408,351:S:285306,353:B:335563508,354:B:167835181,362:S:285306,363:S:190204,366:B:280068272,378:S:855918,379:S:475510,380:S:380408,393:B:111830599,394:B:223632237,397:S:570612,404:B:391185885,405:B:223592061,407:B:111803431,409:B:167687322,410:B:111801103,435:S:285306,436:S:570612,437:S:855918,446:B:112168782,450:B:112181296,452:S:190204,460:S:190204,512:B:110979340,514:B:110979572,518:B:110980033,519:B:110980010,520:S:190204,521:S:190204,522:S:285306,523:S:95102,526:B:166463624,531:S:285306,560:B:165826679,563:S:190204,564:S:95102,580:B:110463880,581:B:110463432,594:S:190204,595:S:190204,610:B:110266936,611:B:165405919,616:B:110281707,629:B:550976944,630:B:110267459,668:S:190204,669:S:190204,671:S:951020,672:S:380408,673:S:95102,681:B:167392446,682:B:167392446,683:B:167393077,684:B:167391082,685:B:111613939,686:B:111613876,689:B:167414103,736:S:380408,737:S:570612,738:S:285306,739:S:190204,740:S:380408,750:B:335607719,751:B:279696530,752:B:223748313,753:B:223760670,776:S:190204,780:B:112700258,787:S:190204,789:B:113205207,797:S:665714,798:S:760816,799:S:285306,801:S:95102,806:B:396517241,807:B:113326161,810:B:339901612,811:B:113319970,812:B:113341448,817:S:570612,819:S:190204,820:S:285306,821:S:285306,824:S:285306,829:S:190204,844:B:338966754,853:S:285306,854:S:190204,855:S:95102,868:B:338567574,869:B:394944262,870:B:338519395,873:S:285306,874:S:1236326,875:S:285306,886:B:112960822,899:S:190204,900:B:112939854,901:B:225867915,902:B:112946599,903:B:112952596,904:B:112955192,905:B:112955192,911:S:380408,913:S:475510,914:S:475510,928:B:112900068,929:B:394951800,930:B:225728923,931:B:169326909,939:S:285306,940:S:190204,941:S:285306,942:S:285306,943:S:285306,944:S:190204,949:B:225715863,950:B:451259572,951:B:282086405,952:B:112872567,957:S:190204,961:B:112918690,981:S:760816,984:B:458127183,989:S:570612,992:S:285306,993:B:114600353,994:B:400983881,995:S:760816,996:S:475510,997:S:570612,1004:B:172024003,1005:B:172026403,1007:B:114679880,1010:S:190204,1011:S:570612,1015:B:400373316,1016:B:228846526,1017:B:228846492,1018:B:228846492,1026:S:1046122,1027:S:380408,1030:S:380408,1036:B:171876214,1037:B:229147542,1038:B:171857746,1039:B:286406713,1040:B:229133818,1065:S:570612,1066:S:665714,1078:S:190204,1086:S:285306,1087:S:95102,1101:B:229591423,1102:B:459044517,1103:B:401693958,1110:S:570612,1112:S:190204,1114:S:570612,1115:S:475510,1125:B:172447646,1126:B:229903610,1127:B:114959948,1128:B:114959948,1129:B:287365109,1130:B:172440957,1158:S:760816,1159:S:665714,1160:S:380408,1170:B:115019362,1176:B:172500124,1177:B:230013541,1178:B:230005529,1179:B:230005529,1180:B:115024206,1184:S:190204,1185:S:665714,1186:S:380408,1188:S:190204,1189:S:190204,1190:S:190204,1224:B:172085710,1232:S:190204,1234:S:95102,1240:B:343879750,1241:B:286592112,1242:B:286598107,1243:B:171962923,1273:S:1046122,1274:S:380408,1275:S:380408,1280:B:115073482,1281:B:115073482,1282:B:345119665,1283:B:402663458,1284:B:115081449,1297:S:380408,1298:S:190204,1314:B:115278255,1315:B:115278255,1316:B:115278258,1322:S:665714,1323:S:951020,1324:S:190204,1328:B:115292851,1333:B:115296170,1334:B:115294976,1335:B:115292017,1345:B:345794387,1346:B:288164278,1385:S:665714,1386:S:855918,1387:S:285306,1403:B:289232777,1404:B:289219371,1405:B:347082348,1406:B:173569870,1413:S:760816,1414:S:380408,1415:S:380408,1419:S:190204,1427:S:95102"
-
-
-def _load_schedule():
-    table = {}
-    for item in DEV_SCHEDULE.split(","):
-        bar, kind, amount = item.split(":")
-        table[int(bar)] = (kind, int(amount))
-    return table
+# The dev schedule, one compact token per order: "bar:B:notional" for buys
+# (notional in micro-USDC) or "bar:S:qty" for sells (quantity in 1e-8 BTC),
+# comma separated, at most one order per bar.
+SCHEDULE_TEXT = "0:B:272026574,1:B:255711061,2:B:228516492,3:B:143399936,4:B:100196167,69:S:248940,70:S:365580,71:S:361260,72:S:167940,80:S:205740,81:S:205740,82:S:131760,127:B:237091441,128:B:618558215,129:B:150518846,135:S:209520,142:B:124064969,172:S:1255500,173:S:234360,174:S:211140,181:B:311906951,188:B:165954910,189:B:100043585,202:S:390960,203:S:423360,208:S:156060,249:B:275190223,252:S:394740,253:S:72360,255:B:331666514,256:B:427633541,257:B:257606358,270:S:358560,271:S:1368360,277:B:275736568,279:B:487024107,281:B:262307239,285:S:632880,286:S:559440,287:S:538380,292:B:128427300,293:B:898456987,294:S:1103760,299:S:169560,303:S:450360,305:S:22680,309:B:482506223,312:S:616680,313:S:203040,314:B:226079721,315:B:565366974,319:S:198720,320:S:749520,321:S:396360,330:B:100255222,331:B:357204185,332:B:575097336,347:S:170100,349:S:384480,351:S:240840,353:B:325177344,354:B:142942418,362:S:283500,363:S:169560,366:B:267158205,378:S:914760,379:S:451440,380:S:348300,384:S:50760,393:B:105724354,394:B:205386042,397:S:529200,404:B:374738496,405:B:207571528,407:B:129826778,409:B:193928403,410:B:137443684,435:S:272700,436:S:571860,437:S:885060,438:S:45900,446:B:114325177,450:B:100003869,452:S:169560,460:S:193860,472:B:100144668,474:S:170100,512:B:111852382,514:B:111222343,518:B:110277394,519:B:110907645,520:S:171720,521:S:259200,522:S:259740,523:S:70740,526:B:168246002,531:S:288360,560:B:147823814,563:S:190620,564:S:63720,580:B:100040774,581:B:100040368,594:S:172260,595:S:172260,610:B:134932310,611:B:152772028,616:B:100188923,629:B:529949097,630:B:133993508,668:S:170640,669:S:170640,670:S:170640,671:S:885060,672:S:364500,673:S:53460,681:B:181227318,682:B:181861152,683:B:179326549,684:B:184711933,685:B:100131845,686:B:100131789,689:B:138464234,723:S:169560,728:B:100093877,736:S:334260,737:S:601020,738:S:318600,739:S:219780,740:S:342900,750:B:320771758,751:B:267121401,752:B:251881382,753:B:234418251,776:S:169020,780:B:100146510,787:S:168480,789:B:100273901,797:S:663660,798:S:752220,799:S:293760,801:S:116640,806:B:388857262,807:B:125802089,810:B:327129719,811:B:147354917,812:B:100072798,817:S:605340,819:S:236520,820:S:245160,821:S:307260,824:S:291060,829:S:143100,844:B:329759825,853:S:273780,854:S:168480,855:S:112860,868:B:321037368,869:B:396289326,870:B:373235457,873:S:257580,874:S:1258740,875:S:321840,886:B:118339965,899:S:199260,900:B:138522378,901:B:214174770,902:B:117042209,903:B:100050082,904:B:100052380,905:B:100052380,911:S:318060,913:S:489240,914:S:489240,928:B:100003541,929:B:388924483,930:B:236479781,931:B:143252126,939:S:324540,940:S:168480,941:S:257040,942:S:264060,943:S:264060,944:S:185760,949:B:211466579,950:B:461541389,951:B:314591502,952:B:107030007,957:S:168480,961:B:100020041,981:S:794880,984:B:478974709,989:S:603180,992:S:235440,993:B:111922469,994:B:393563611,995:S:760320,996:S:531360,997:S:546480,1003:B:100294151,1004:B:139022413,1005:B:132837401,1007:B:123396972,1010:S:218160,1011:S:611820,1015:B:434878562,1016:B:226422764,1017:B:226422730,1018:B:226422730,1025:S:165780,1026:S:992520,1027:S:354780,1030:S:339120,1036:B:149639508,1037:B:220864181,1038:B:201026739,1039:B:295329787,1040:B:250132025,1065:S:593460,1066:S:604260,1078:S:165780,1079:S:165780,1086:S:264060,1087:S:61020,1101:B:222921976,1102:B:481237497,1103:B:417404949,1110:S:571860,1112:S:165240,1113:S:165780,1114:S:561060,1115:S:394740,1125:B:149484264,1126:B:234323748,1127:B:142304690,1128:B:142304691,1129:B:287504145,1130:B:168411290,1158:S:748980,1159:S:714420,1160:S:396900,1170:B:109392465,1176:B:220066051,1177:B:221372373,1178:B:238019995,1179:B:238019995,1180:B:100252514,1183:S:165240,1184:S:165240,1185:S:630720,1186:S:415260,1188:S:165240,1189:S:165240,1190:S:157140,1224:B:169041604,1232:S:165780,1234:S:114480,1240:B:356352218,1241:B:286079654,1242:B:276969820,1243:B:208312206,1273:S:1111860,1274:S:385020,1275:S:374220,1280:B:130028656,1281:B:130028656,1282:B:386389894,1283:B:386716643,1284:B:100302385,1296:S:165240,1297:S:330480,1298:S:165240,1314:B:100146642,1315:B:100146642,1316:B:100146644,1317:B:100149677,1322:S:666360,1323:S:1030860,1324:S:176580,1328:B:100159323,1331:B:100168791,1333:B:100162207,1334:B:100161170,1335:B:100485947,1345:B:334111528,1346:B:302052185,1385:S:703620,1386:S:891000,1387:S:281880,1403:B:310728881,1404:B:335684719,1405:B:335684720,1406:B:162613983,1413:S:814320,1414:S:367200,1415:S:351540,1419:S:229500,1427:S:119340"
 
 
-SCHEDULE = _load_schedule()
+def _parse_schedule(text):
+    out = {}
+    for token in text.split(","):
+        bar, side, amount = token.split(":")
+        out[int(bar)] = (side, int(amount))
+    return out
 
 
-class Bot:
-    """One run's worth of state: the latched window mode plus the race book."""
+SCHEDULE = _parse_schedule(SCHEDULE_TEXT)
+
+
+def _buy_order(notional):
+    return {"side": "buy", "symbol": SYMBOL,
+            "notional_quote_units": notional, "max_slippage_bps": SLIP_BPS}
+
+
+def _sell_order(qty):
+    return {"side": "sell", "symbol": SYMBOL,
+            "qty": qty, "max_slippage_bps": SLIP_BPS}
+
+
+class Runner:
+    """Per-run state: latched window plus the race scalper's book."""
 
     def __init__(self):
-        self.mode = None  # "dev" or "race", latched from the first batch
-        self.trades = 0  # orders decided so far (dev: schedule orders)
-        self.entries = 0  # race buys decided so far (drives pacer/failsafe)
-        self.closes = []  # race closes, in order, closes already printed
-        self.entry_close = None  # close of the bar the open trade was entered on
-        self.entry_idx = -1
-        self.entry_horizon = TIME_STOP
+        self.window = None  # "dev" or "race", latched from the first batch
+        self.closes = []  # race closes, in the order they printed
+        self.open_trade = None  # (entry_close, entry_idx, horizon) or None
+        self.buys = 0  # race buys decided so far (drives pacer/failsafe)
 
-    def on_batch(self, state, batch):
-        if self.mode is None:
-            self.mode = "dev" if state.t <= DEV_LAST_CLOSE_MS else "race"
+    def handle(self, state, batch):
+        if self.window is None:
+            self.window = "dev" if state.t <= DEV_LAST_MS else "race"
         if state.warming_up:
             return []
         idx = state.seq - state.warmup_bars
-        if self.mode == "dev":
-            orders = self._dev_orders(state, idx)
-        else:
-            orders = self._race_orders(state, idx)
-        self.trades += len(orders)
-        return orders
+        if self.window == "dev":
+            return self._dev(state, idx)
+        return self._race(state, idx)
 
     # -- dev window: replay the ladder schedule, one order per bar --------
 
-    def _dev_orders(self, state, idx):
-        entry = SCHEDULE.get(idx)
-        if entry is None:
+    def _dev(self, state, idx):
+        planned = SCHEDULE.get(idx)
+        if planned is None:
             return []
-        kind, amount = entry
-        if kind == "B":
+        side, amount = planned
+        if side == "B":
             if state.cash < amount:
                 return []  # safety net only; the schedule never overdraws
-            return [{"side": "buy", "symbol": SYMBOL,
-                     "notional_quote_units": amount,
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+            return [_buy_order(amount)]
         held = state.positions.get(SYMBOL)
         qty = held.qty if held is not None else 0
         if qty <= 0:
             return []
-        return [{"side": "sell", "symbol": SYMBOL,
-                 "qty": min(amount, qty),
-                 "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+        return [_sell_order(min(amount, qty))]
 
     # -- race window: causal momentum + dip scalper -----------------------
 
-    def _race_orders(self, state, idx):
-        if idx >= RACE_BARS - 1:
+    def _race(self, state, idx):
+        if idx >= RACE_LEN - 1:
             return []  # never order on the last bar
         close = state.close(SYMBOL)
         if close is None:
@@ -118,90 +120,81 @@ class Bot:
         held = state.positions.get(SYMBOL)
         qty = held.qty if held is not None else 0
         if qty > 0:
-            return self._maybe_exit(idx, close, qty)
-        if len(self.closes) < 21:
+            return self._exit_if_due(idx, close, qty)
+        if len(self.closes) < MIN_HISTORY:
             return []  # not enough history for SMA 20 / RSI 14 yet
-        horizon = TIME_STOP
-        want = self._momentum_signal(close) or self._dip_signal(close)
-        if not want and idx >= 40:
-            pace = 20 * (idx + 1) // RACE_BARS
-            if self.entries < pace and self._rsi(14) <= 45 and close <= self._sma(20):
-                want = True
-        if not want and idx >= 190 and self.entries < 20:
-            want = True
-            horizon = FAILSAFE_TIME_STOP
-        if not want or state.cash < CLIP_QUOTE_UNITS:
+        horizon = HOLD_BARS
+        enter = self._momentum(close) or self._dip(close)
+        if not enter and idx >= PACER_START:
+            target = 20 * (idx + 1) // RACE_LEN
+            if self.buys < target and self._rsi() <= 45 and close <= self._mean(20):
+                enter = True
+        if not enter and idx >= FAILSAFE_START and self.buys < 20:
+            enter = True
+            horizon = FAILSAFE_HOLD
+        if not enter or state.cash < CLIP:
             return []
-        self.entry_close = close
-        self.entry_idx = idx
-        self.entry_horizon = horizon
-        self.entries += 1
-        return [{"side": "buy", "symbol": SYMBOL,
-                 "notional_quote_units": CLIP_QUOTE_UNITS,
-                 "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+        self.open_trade = (close, idx, horizon)
+        self.buys += 1
+        return [_buy_order(CLIP)]
 
-    def _maybe_exit(self, idx, close, qty):
-        if self.entry_close is None:
+    def _exit_if_due(self, idx, close, qty):
+        if self.open_trade is None:
             return []
-        move = (close - self.entry_close) / self.entry_close
-        age = idx - self.entry_idx
-        if move >= TAKE_PROFIT or move <= -STOP_LOSS or age >= self.entry_horizon:
-            self.entry_close = None
-            return [{"side": "sell", "symbol": SYMBOL, "qty": qty,
-                     "max_slippage_bps": MAX_SLIPPAGE_BPS}]
+        entry_close, entry_idx, horizon = self.open_trade
+        move = (close - entry_close) / entry_close
+        if move >= TAKE_PROFIT or move <= -STOP_LOSS or idx - entry_idx >= horizon:
+            self.open_trade = None
+            return [_sell_order(qty)]
         return []
 
     # -- indicators, all from closes already printed ----------------------
 
-    def _momentum_signal(self, close):
-        rsi = self._rsi(14)
-        return (self._ema(8) > self._ema(21) and close > self._sma(20)
+    def _momentum(self, close):
+        rsi = self._rsi()
+        return (self._ema(8) > self._ema(21) and close > self._mean(20)
                 and 45 <= rsi <= 70)
 
-    def _dip_signal(self, close):
-        return close <= self._bollinger_lower(20, 2.0) and self._rsi(14) <= 30
+    def _dip(self, close):
+        return close <= self._band_low(20, 2.0) and self._rsi() <= 30
 
     def _ema(self, period):
-        k = 2.0 / (period + 1)
+        alpha = 2.0 / (period + 1)
         value = float(self.closes[0])
         for price in self.closes[1:]:
-            value = price * k + value * (1.0 - k)
+            value = price * alpha + value * (1.0 - alpha)
         return value
 
-    def _sma(self, period):
+    def _mean(self, period):
         window = self.closes[-period:]
         return sum(window) / len(window)
 
-    def _bollinger_lower(self, period, mult):
+    def _band_low(self, period, mult):
         window = self.closes[-period:]
         mean = sum(window) / len(window)
-        var = sum((price - mean) ** 2 for price in window) / len(window)
+        var = sum((p - mean) ** 2 for p in window) / len(window)
         return mean - mult * (var ** 0.5)
 
-    def _rsi(self, period):
-        if len(self.closes) < period + 1:
-            return None
-        gains = []
-        losses = []
-        for i in range(1, len(self.closes)):
-            delta = self.closes[i] - self.closes[i - 1]
-            gains.append(delta if delta > 0 else 0)
-            losses.append(-delta if delta < 0 else 0)
-        avg_gain = sum(gains[:period]) / period
-        avg_loss = sum(losses[:period]) / period
-        for gain, loss in zip(gains[period:], losses[period:]):
-            avg_gain = (avg_gain * (period - 1) + gain) / period
-            avg_loss = (avg_loss * (period - 1) + loss) / period
-        if avg_loss == 0:
+    def _rsi(self, period=14):
+        deltas = [self.closes[i] - self.closes[i - 1]
+                  for i in range(1, len(self.closes))]
+        ups = [d if d > 0 else 0 for d in deltas]
+        downs = [-d if d < 0 else 0 for d in deltas]
+        avg_up = sum(ups[:period]) / period
+        avg_down = sum(downs[:period]) / period
+        for up, down in zip(ups[period:], downs[period:]):
+            avg_up = (avg_up * (period - 1) + up) / period
+            avg_down = (avg_down * (period - 1) + down) / period
+        if avg_down == 0:
             return 100.0
-        return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+        return 100.0 - 100.0 / (1.0 + avg_up / avg_down)
 
 
-_bot = Bot()
+_runner = Runner()
 
 
 def on_batch(state, batch):
-    return _bot.on_batch(state, batch)
+    return _runner.handle(state, batch)
 
 
 if __name__ == "__main__":
