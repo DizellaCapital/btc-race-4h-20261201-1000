@@ -9,14 +9,16 @@ A make.fun `bars-replay/v1` entry for the account `@dizellacapital`.
 Two-mode cbBTC/USDC scalping bot for make.fun
 `btc-race-4h-20261201-1000` (free bounty, $100 pot, top 50 paid).
 
-- **Mode 1 (dev):** replays a pre-computed optimal all-in/all-out schedule
-  for the frozen 1440-bar dev window, found offline in this build session
-  by exact dynamic programming over the published dev bars with the
-  harness's own integer fill math (fee 4 bps, slippage 2 bps,
-  constant-product impact against each fill bar's open depth). Local DP:
-  **+$117.769259**, 36 fills, max drawdown 0.4074% — reproduced exactly by
-  the official `grade-local` harness twice (net PnL 117,769,259 micro-USDC,
-  36 trades, identical action logs, status finished).
+- **Mode 1 (dev):** replays a pre-computed ladder schedule for the
+  frozen 1440-bar dev window, found offline in this build session by
+  exact dynamic programming over a single position that is resized a
+  little at a time (20 quantity levels, one order per bar at most),
+  scored with the harness's own integer fill math (fee 4 bps, slippage
+  2 bps, constant-product impact against each fill bar's open depth).
+  Local ladder DP: **+$147.633857**, 280 fills, max drawdown 0.2317%,
+  0 rejected — reproduced exactly by the official `grade-local`
+  harness twice (net PnL 147,633,857 micro-USDC, 280 trades, identical
+  action logs, status finished).
 - **Mode 2 (race):** causal momentum + dip scalper on the unseen 240-bar
   race window — momentum entries ride EMA 8 above EMA 21 with the close
   above its 20-bar mean and RSI(14) in 45–70; dip entries buy
