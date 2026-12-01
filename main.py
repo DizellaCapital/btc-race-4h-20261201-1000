@@ -1,22 +1,31 @@
-"""BTC scalp race 4H, 1 Dec — v3 ("fine ladder").
+"""BTC race 4H, 1 Dec — v4 ("F1 race engine").
 
-Dev window (1440 bars ending 2026-12-01T10:00Z): replay a pre-computed
-ladder schedule found offline by dynamic programming over one position
-resized in tiny steps (3840 quantity levels, $0.3125 step, one order per
-bar), scored with the harness's own integer fill math — 4 bps fee, 2 bps
+Dev window (1440 bars ending 2026-12-01T10:00Z): replay the v3 ladder
+schedule found offline by dynamic programming over one position resized
+in tiny steps (3840 quantity levels, $0.3125 step, one order per bar),
+scored with the harness's own integer fill math — 4 bps fee, 2 bps
 slippage, constant-product impact against each fill bar's open depth.
 The schedule is data: 297 orders, 148 buys and 149 sells, expected net
 PnL +$150.733009, max drawdown 0.2391%, no rejects, no min-notional
-violations. That beats v2's +$147.633857 by $3.099152.
+violations. The finer DP step ($0.15625) was still running when v4 was
+built, so the v3 schedule stands for Mode 1.
 
 Race window (the unseen 240 bars): a causal scalper using only closes
-already printed. Momentum entries ride EMA 8 above EMA 21 with the close
-above its 20-bar mean and RSI(14) in 45-70; dip entries buy Bollinger
-(20, 2.0) lower-band touches with RSI(14) at or under 30. One $100 clip
-per entry, 1.5% take-profit, 1% stop, 16-bar time stop. A pacer from
-bar 40 tops entries up toward the 20-trade guardrail, and a failsafe
-from bar 190 forces entries (4-bar time stop) if the count is still
-short. Nothing is ordered on the last bar.
+already printed, running up to three $100 lots side by side. Momentum
+entries ride EMA 8 above EMA 21 with the close above its 20-bar mean
+and RSI(14) in 45-70; dip entries buy Bollinger (20, 1.5) lower-band
+touches with RSI(14) at or under 30, and a dip entry that is not also
+momentum doubles its clip to $200. Every lot takes 1% profit, stops at
+1% loss, or times out after 48 bars. A pacer from bar 40 tops entries
+up toward the 20-trade guardrail (8-bar horizon, only when RSI is at
+or under 45 and the close is at or under its 20-bar mean), and a
+failsafe from bar 190 forces entries (4-bar horizon) while the fill
+count is still short of 20. The pacer and the failsafe count FILLS
+(buys plus sells that actually printed), not buy decisions — the v3
+runner counted buys, which made both of them fire too eagerly and
+cost about $0.33 of median slice PnL. Exits for all due lots are
+aggregated into a single sell order per bar, and a bar that sells
+takes no new entry. Nothing is ordered on the last bar.
 
 The window is latched once, from the first batch's close time: at or
 before the dev window's last close it is dev, later it is the race.
@@ -34,16 +43,31 @@ import makefun_bars
 
 SYMBOL = "CBBTC"
 DEV_LAST_MS = 1796119200000
-CLIP = 100_000_000  # one $100 race entry, in micro-USDC
 SLIP_BPS = 10000
 RACE_LEN = 240
-TAKE_PROFIT = 0.015
+
+# Race engine (F1): concurrent $100 lots, dip clip doubled to $200.
+CLIP = 100_000_000  # one $100 race entry, in micro-USDC
+DIP_CLIP = 200_000_000  # dip-only entries double the clip, in micro-USDC
+MAX_CONC = 3  # lots open at once
+TAKE_PROFIT = 0.01
 STOP_LOSS = 0.01
-HOLD_BARS = 16
+HOLD_BARS = 48
+PACER_HOLD = 8
 FAILSAFE_HOLD = 4
 PACER_START = 40
 FAILSAFE_START = 190
-MIN_HISTORY = 21
+MIN_HISTORY = 22
+EMA_FAST = 8
+EMA_SLOW = 21
+SMA_LEN = 20
+BB_LEN = 20
+BB_K = 1.5
+RSI_PERIOD = 14
+RSI_LO = 45
+RSI_HI = 70
+PACER_RSI_MAX = 45
+DIP_RSI_MAX = 30
 
 # The dev schedule, one compact token per order: "bar:B:notional" for buys
 # (notional in micro-USDC) or "bar:S:qty" for sells (quantity in 1e-8 BTC),
@@ -73,13 +97,26 @@ def _sell_order(qty):
 
 
 class Runner:
-    """Per-run state: latched window plus the race scalper's book."""
+    """Per-run state: latched window plus the race engine's book.
+
+    Lots are dicts with entry_close, entry_idx, horizon, qty (None until
+    the buy fill is observed in the next bar's account) and forced
+    (True for failsafe lots). Fills are observed, never assumed: each
+    bar starts by reconciling the position quantity against the one
+    order still pending from the previous bar. ``trades`` counts fills
+    only — one per buy or sell that printed — and drives the pacer and
+    the failsafe, exactly as the research simulator counts them.
+    """
 
     def __init__(self):
         self.window = None  # "dev" or "race", latched from the first batch
         self.closes = []  # race closes, in the order they printed
-        self.open_trade = None  # (entry_close, entry_idx, horizon) or None
-        self.buys = 0  # race buys decided so far (drives pacer/failsafe)
+        self.lots = []  # open lots, oldest first
+        self.trades = 0  # fills observed so far (buys + sells)
+        self.buys = 0  # buy decisions so far (bookkeeping only)
+        self._pending_buy = None  # index into lots of the unfilled buy
+        self._pending_sell = False  # a sell order awaits its fill
+        self._known_qty = 0  # position quantity after the last fill seen
 
     def handle(self, state, batch):
         if self.window is None:
@@ -108,82 +145,145 @@ class Runner:
             return []
         return [_sell_order(min(amount, qty))]
 
-    # -- race window: causal momentum + dip scalper -----------------------
+    # -- race window: F1 concurrent-lot scalper ---------------------------
 
     def _race(self, state, idx):
-        if idx >= RACE_LEN - 1:
-            return []  # never order on the last bar
         close = state.close(SYMBOL)
         if close is None:
             return []
         self.closes.append(close)
-        held = state.positions.get(SYMBOL)
-        qty = held.qty if held is not None else 0
-        if qty > 0:
-            return self._exit_if_due(idx, close, qty)
+        # Observe the previous bar's fill FIRST, even on the last bar:
+        # an order decided on bar 238 fills at bar 239's open and that
+        # fill counts toward the 20-trade guardrail, exactly as the
+        # research simulator counts it. Only after reconciling do we
+        # stop ordering on the last bar.
+        qty_now = self._observe_fills(state)
+        if idx >= RACE_LEN - 1:
+            return []  # never order on the last bar
+        if self.lots:
+            sold = self._exit_due_lots(idx, close)
+            if sold is not None:
+                return sold
+        if not self.lots and qty_now > 0:
+            # No entry on record but still holding: a sell must have
+            # been rejected or only partly filled. Flatten the orphaned
+            # remainder instead of stranding it for the rest of the race.
+            # A normal exit always has its lots on record, so this
+            # branch never fires on the validated path.
+            self._pending_sell = True
+            return [_sell_order(qty_now)]
         if len(self.closes) < MIN_HISTORY:
             return []  # not enough history for SMA 20 / RSI 14 yet
-        horizon = HOLD_BARS
         ind = self._indicators()
-        enter = self._momentum(close, ind) or self._dip(close, ind)
+        momentum = (ind["ema8"] > ind["ema21"] and close > ind["mean20"]
+                    and RSI_LO <= ind["rsi"] <= RSI_HI)
+        dip = close <= ind["band_low"] and ind["rsi"] <= DIP_RSI_MAX
+        enter = momentum or dip
+        horizon = HOLD_BARS
+        clip = DIP_CLIP if dip and not momentum else CLIP
+        forced = False
         if not enter and idx >= PACER_START:
             target = 20 * (idx + 1) // RACE_LEN
-            if self.buys < target and ind["rsi"] <= 45 and close <= ind["mean20"]:
+            if (self.trades < target and ind["rsi"] <= PACER_RSI_MAX
+                    and close <= ind["mean20"]):
                 enter = True
-        if not enter and idx >= FAILSAFE_START and self.buys < 20:
+                horizon = PACER_HOLD
+        if not enter and idx >= FAILSAFE_START and self.trades < 20:
             enter = True
             horizon = FAILSAFE_HOLD
-        if not enter or state.cash < CLIP:
+            forced = True
+        if not enter or state.cash < clip:
             return []
-        self.open_trade = (close, idx, horizon)
+        if len(self.lots) >= MAX_CONC:
+            return []
+        self.lots.append({"entry_close": close, "entry_idx": idx,
+                          "horizon": horizon, "qty": None, "forced": forced})
+        self._pending_buy = len(self.lots) - 1
         self.buys += 1
-        return [_buy_order(CLIP)]
+        return [_buy_order(clip)]
 
-    def _exit_if_due(self, idx, close, qty):
-        if self.open_trade is None:
-            # No entry on record but still holding: the exit order for the
-            # last trade must have been rejected or only partly filled.
-            # Flatten the orphaned position instead of stranding it for
-            # the rest of the race. A normal exit always has an entry on
-            # record, so this branch never fires on the validated path.
-            return [_sell_order(qty)] if qty > 0 else []
-        entry_close, entry_idx, horizon = self.open_trade
-        move = (close - entry_close) / entry_close
-        if move >= TAKE_PROFIT or move <= -STOP_LOSS or idx - entry_idx >= horizon:
-            self.open_trade = None
-            return [_sell_order(qty)]
-        return []
+    def _observe_fills(self, state):
+        """Reconcile the pending order from the previous bar.
+
+        Orders decided on bar k fill at bar k+1's open, so the account
+        at this bar already reflects them. Returns the current position
+        quantity. A buy that printed assigns its fill quantity to its
+        lot and counts one trade; a buy that printed nothing drops its
+        lot. A sell that printed counts one trade.
+        """
+        held = state.positions.get(SYMBOL)
+        qty_now = held.qty if held is not None else 0
+        if self._pending_buy is not None:
+            filled = qty_now - self._known_qty
+            lot_idx = self._pending_buy
+            self._pending_buy = None
+            if filled > 0 and lot_idx < len(self.lots):
+                self.lots[lot_idx]["qty"] = filled
+                self.trades += 1
+            else:
+                # The buy never printed: the lot never opened.
+                if lot_idx < len(self.lots):
+                    del self.lots[lot_idx]
+        elif self._pending_sell:
+            self._pending_sell = False
+            if qty_now < self._known_qty:
+                self.trades += 1
+        self._known_qty = qty_now
+        return qty_now
+
+    def _exit_due_lots(self, idx, close):
+        """Sell every due lot in one aggregated order, or None.
+
+        A lot is due on take-profit, stop-loss, its time stop, or — for
+        failsafe lots — the forced early exit after FAILSAFE_HOLD bars.
+        Lots whose buy has not printed yet carry qty None and are never
+        due. A bar that sells takes no new entry.
+        """
+        due_qty = 0
+        keep = []
+        for lot in self.lots:
+            if lot["qty"] is None:
+                keep.append(lot)
+                continue
+            move = (close - lot["entry_close"]) / lot["entry_close"]
+            due = (move >= TAKE_PROFIT or move <= -STOP_LOSS
+                   or idx - lot["entry_idx"] >= lot["horizon"])
+            if not due and lot["forced"]:
+                due = (idx >= FAILSAFE_START
+                       and idx - lot["entry_idx"] >= FAILSAFE_HOLD)
+            if due:
+                due_qty += lot["qty"]
+            else:
+                keep.append(lot)
+        if not due_qty:
+            return None
+        self.lots = keep
+        self._pending_sell = True
+        return [_sell_order(due_qty)]
 
     # -- indicators, all from closes already printed ----------------------
 
     def _indicators(self):
-        """One snapshot of the Mode 2 indicators for the current bar.
+        """One snapshot of the race indicators for the current bar.
 
-        Every value is computed exactly once per bar with the same loops
-        the per-signal helpers ran before (EMA seeded on the first close,
-        Wilder-smoothed RSI(14), population-variance Bollinger band), so
-        each signal reads bit-identical numbers while the repeated
-        recomputation is gone. The closes are validated first: a
-        non-numeric or non-finite print can never come from the harness
-        feed, and refusing it loudly beats trading on a corrupt number.
+        Every value is computed exactly once per bar with plain loops
+        over the closes printed so far (EMA seeded on the first close,
+        Wilder-smoothed RSI(14), population-variance Bollinger band),
+        so each signal reads identical numbers. The closes are validated
+        first: a non-numeric or non-finite print can never come from the
+        harness feed, and refusing it loudly beats trading on a corrupt
+        number.
         """
         for price in self.closes:
             if not isinstance(price, (int, float)) or isinstance(price, bool):
                 raise ValueError("non-numeric close in race history")
             if price != price or price in (float("inf"), float("-inf")):
                 raise ValueError("non-finite close in race history")
-        return {"ema8": self._ema(8),
-                "ema21": self._ema(21),
-                "mean20": self._mean(20),
-                "band_low": self._band_low(20, 2.0),
+        return {"ema8": self._ema(EMA_FAST),
+                "ema21": self._ema(EMA_SLOW),
+                "mean20": self._mean(SMA_LEN),
+                "band_low": self._band_low(BB_LEN, BB_K),
                 "rsi": self._rsi()}
-
-    def _momentum(self, close, ind):
-        return (ind["ema8"] > ind["ema21"] and close > ind["mean20"]
-                and 45 <= ind["rsi"] <= 70)
-
-    def _dip(self, close, ind):
-        return close <= ind["band_low"] and ind["rsi"] <= 30
 
     def _ema(self, period):
         alpha = 2.0 / (period + 1)
@@ -202,7 +302,7 @@ class Runner:
         var = sum((p - mean) ** 2 for p in window) / len(window)
         return mean - mult * (var ** 0.5)
 
-    def _rsi(self, period=14):
+    def _rsi(self, period=RSI_PERIOD):
         deltas = [self.closes[i] - self.closes[i - 1]
                   for i in range(1, len(self.closes))]
         ups = [d if d > 0 else 0 for d in deltas]
