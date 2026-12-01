@@ -14,13 +14,19 @@ Two-mode cbBTC/USDC scalping bot for make.fun
   by exact dynamic programming over the published dev bars with the
   harness's own integer fill math (fee 4 bps, slippage 2 bps,
   constant-product impact against each fill bar's open depth). Local DP:
-  **+$117.769259**, 36 fills, max drawdown 0.4074%.
-- **Mode 2 (race):** causal mean-reversion scalper on the unseen 240-bar
-  race window — Bollinger(20) dip entries with an RSI(14) filter, one $100
-  clip at a time, take-profit / stop-loss / mean-reversion exit / time
-  stop, plus a pace-aware pacer and a late failsafe so the entry always
-  clears the 20-trade guardrail. Validated on all 1,201 rolling 240-bar
-  slices of the dev window (numbers in the repo notes).
+  **+$117.769259**, 36 fills, max drawdown 0.4074% — reproduced exactly by
+  the official `grade-local` harness twice (net PnL 117,769,259 micro-USDC,
+  36 trades, identical action logs, status finished).
+- **Mode 2 (race):** causal momentum + dip scalper on the unseen 240-bar
+  race window — momentum entries ride EMA 8 above EMA 21 with the close
+  above its 20-bar mean and RSI(14) in 45–70; dip entries buy
+  Bollinger(20, 2.0) lower-band touches with RSI(14) at or under 30. One
+  $100 clip at a time, 1.5% take-profit, 1% stop-loss, 16-bar time stop,
+  plus a pace-aware pacer from bar 40 and a hard failsafe from bar 190 so
+  the entry always clears the 20-trade guardrail. Validated on all 1,201
+  rolling 240-bar slices of the dev window with the harness's exact fill
+  math: median −$1.173, p90 +$0.091, worst −$3.856, min fills 20, 0
+  slices under 20 trades, max drawdown 0.42%, 0 rejected.
 
 Python 3.13 stdlib only. Deterministic: no clock, no network, no
 randomness — two runs on the same data produce identical orders.
