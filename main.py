@@ -124,10 +124,11 @@ class Runner:
         if len(self.closes) < MIN_HISTORY:
             return []  # not enough history for SMA 20 / RSI 14 yet
         horizon = HOLD_BARS
-        enter = self._momentum(close) or self._dip(close)
+        ind = self._indicators()
+        enter = self._momentum(close, ind) or self._dip(close, ind)
         if not enter and idx >= PACER_START:
             target = 20 * (idx + 1) // RACE_LEN
-            if self.buys < target and self._rsi() <= 45 and close <= self._mean(20):
+            if self.buys < target and ind["rsi"] <= 45 and close <= ind["mean20"]:
                 enter = True
         if not enter and idx >= FAILSAFE_START and self.buys < 20:
             enter = True
@@ -140,7 +141,12 @@ class Runner:
 
     def _exit_if_due(self, idx, close, qty):
         if self.open_trade is None:
-            return []
+            # No entry on record but still holding: the exit order for the
+            # last trade must have been rejected or only partly filled.
+            # Flatten the orphaned position instead of stranding it for
+            # the rest of the race. A normal exit always has an entry on
+            # record, so this branch never fires on the validated path.
+            return [_sell_order(qty)] if qty > 0 else []
         entry_close, entry_idx, horizon = self.open_trade
         move = (close - entry_close) / entry_close
         if move >= TAKE_PROFIT or move <= -STOP_LOSS or idx - entry_idx >= horizon:
@@ -150,13 +156,34 @@ class Runner:
 
     # -- indicators, all from closes already printed ----------------------
 
-    def _momentum(self, close):
-        rsi = self._rsi()
-        return (self._ema(8) > self._ema(21) and close > self._mean(20)
-                and 45 <= rsi <= 70)
+    def _indicators(self):
+        """One snapshot of the Mode 2 indicators for the current bar.
 
-    def _dip(self, close):
-        return close <= self._band_low(20, 2.0) and self._rsi() <= 30
+        Every value is computed exactly once per bar with the same loops
+        the per-signal helpers ran before (EMA seeded on the first close,
+        Wilder-smoothed RSI(14), population-variance Bollinger band), so
+        each signal reads bit-identical numbers while the repeated
+        recomputation is gone. The closes are validated first: a
+        non-numeric or non-finite print can never come from the harness
+        feed, and refusing it loudly beats trading on a corrupt number.
+        """
+        for price in self.closes:
+            if not isinstance(price, (int, float)) or isinstance(price, bool):
+                raise ValueError("non-numeric close in race history")
+            if price != price or price in (float("inf"), float("-inf")):
+                raise ValueError("non-finite close in race history")
+        return {"ema8": self._ema(8),
+                "ema21": self._ema(21),
+                "mean20": self._mean(20),
+                "band_low": self._band_low(20, 2.0),
+                "rsi": self._rsi()}
+
+    def _momentum(self, close, ind):
+        return (ind["ema8"] > ind["ema21"] and close > ind["mean20"]
+                and 45 <= ind["rsi"] <= 70)
+
+    def _dip(self, close, ind):
+        return close <= ind["band_low"] and ind["rsi"] <= 30
 
     def _ema(self, period):
         alpha = 2.0 / (period + 1)
